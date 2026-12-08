@@ -27,14 +27,18 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.KeyStore;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -42,7 +46,11 @@ import java.util.concurrent.Executor;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
+import javax.crypto.CipherOutputStream;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
@@ -81,6 +89,9 @@ public class MainActivity extends Activity {
     private static final String TRANSFORM = "AES/GCM/NoPadding";
     private static final int REQ_PICK = 41;
     private static final int REQ_RESTORE = 42;
+    private static final int REQ_EXPORT = 43;
+    private static final int REQ_BACKUP_PICK = 44;
+    private static final int BACKUP_ITERATIONS = 120000;
 
     private static class Entry {
         long id; String name, mime; long size, added;
@@ -95,6 +106,13 @@ public class MainActivity extends Activity {
     private boolean internalNav = false;   // picker/viewer launched by us
     private boolean viewing = false;       // a viewer holds our temp copy
     private Entry pendingRestore = null;
+    private char[] backupPass = null;      // lives only during a backup flow
+    private Uri backupDest = null;         // export destination chosen in the picker
+    private File backupTmp = null;         // export is built here, copied out only when whole
+    private DataOutputStream backupOut = null;
+    private BackupReader bkReader = null;
+    private int bkTotal = 0, bkDone = 0;
+    private final List<Entry> restored = new ArrayList<>();  // import commits only at the end
 
     private LinearLayout lockedView, lockerView;
     private TextView capText, lockStatus, lockerStatus;
@@ -169,6 +187,14 @@ public class MainActivity extends Activity {
         row.addView(addBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         row.addView(lockBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         lockerView.addView(row);
+        LinearLayout bkRow = new LinearLayout(this);
+        Button exportBtn = new Button(this); exportBtn.setText("EXPORT BACKUP");
+        exportBtn.setOnClickListener(v -> askExportPassphrase());
+        Button importBtn = new Button(this); importBtn.setText("RESTORE BACKUP");
+        importBtn.setOnClickListener(v -> pickBackup());
+        bkRow.addView(exportBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        bkRow.addView(importBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        lockerView.addView(bkRow);
         root.addView(lockerView);
 
         TextView footer = new TextView(this);
@@ -553,6 +579,7 @@ public class MainActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) {
             if (req == REQ_PICK && unlocked) lockerStatus.setText("No file picked — nothing added.");
             pendingRestore = null;
+            wipeBackupPass();
             return;
         }
         Uri uri = data.getData();
@@ -562,6 +589,8 @@ public class MainActivity extends Activity {
             pendingRestore = null;
             restoreTo(e, uri);
         }
+        else if (req == REQ_EXPORT) exportBackup(uri);
+        else if (req == REQ_BACKUP_PICK) askImportPassphrase(uri);
     }
 
     private void sealPickedFile(Uri uri) {
@@ -737,6 +766,439 @@ public class MainActivity extends Activity {
                                     });
                         }))
             .show();
+    }
+
+
+    // ================= flows: backup & restore =================
+    //
+    // The one road out of the vault as a whole. EXPORT BACKUP seals
+    // every file into ONE backup file under a key derived from a
+    // passphrase the owner sets (PBKDF2 -> AES-256-GCM) - the Android
+    // KeyStore key never leaves the phone, so the backup is sealed
+    // fresh from the decrypted contents. RESTORE BACKUP opens such a
+    // file on any install and re-seals each file under THIS phone's
+    // own key, so a backup survives a lost or replaced phone.
+    //
+    // Backup file: "FLBK" + a version byte + salt + iteration count
+    // + IV, then one continuous GCM stream whose plaintext is a file
+    // count, then per file: name, mime, true size, and the file's own
+    // bytes. Both directions are all-or-nothing: export is built in a
+    // cache file and copied to the chosen place only when it is
+    // whole; import commits its list only after the backup's seal
+    // verifies end to end - a wrong passphrase or a damaged file
+    // restores nothing and touches nothing.
+
+    private SecretKey deriveBackupKey(char[] pass, byte[] salt, int iterations) throws Exception {
+        PBEKeySpec spec = new PBEKeySpec(pass, salt, iterations, 256);
+        byte[] raw = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec).getEncoded();
+        spec.clearPassword();
+        return new SecretKeySpec(raw, "AES");
+    }
+
+    private void wipeBackupPass() {
+        if (backupPass != null) { Arrays.fill(backupPass, '\0'); backupPass = null; }
+    }
+
+    private static void writeIntBE(OutputStream out, int v) throws Exception {
+        out.write((v >>> 24) & 0xFF); out.write((v >>> 16) & 0xFF);
+        out.write((v >>> 8) & 0xFF); out.write(v & 0xFF);
+    }
+
+    private static void readRawFully(InputStream in, byte[] b) throws Exception {
+        int off = 0, n;
+        while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+        if (off < b.length) throw new EOFException("backup ends early");
+    }
+
+    private static int readRawInt(InputStream in) throws Exception {
+        byte[] b = new byte[4];
+        readRawFully(in, b);
+        return ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16)
+                | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
+    }
+
+    /** Plaintext reader over the backup's one GCM stream: buffers the
+     *  cipher's output so callers can pull exact byte counts. The last
+     *  plaintext and the seal's verdict both live in doFinal, so the
+     *  pump runs it when the raw stream ends; finish() then proves
+     *  nothing was left over. */
+    private static class BackupReader {
+        private final InputStream raw;
+        private final Cipher cipher;
+        private byte[] buf = new byte[0];
+        private int pos = 0;
+        private boolean rawDone = false;
+        private boolean finalized = false;
+
+        BackupReader(InputStream raw, Cipher cipher) { this.raw = raw; this.cipher = cipher; }
+
+        private boolean fill() throws Exception {
+            while (pos >= buf.length) {
+                if (finalized) return false;
+                if (!rawDone) {
+                    byte[] chunk = new byte[65536];
+                    int n = raw.read(chunk);
+                    if (n < 0) { rawDone = true; continue; }
+                    buf = cipher.update(chunk, 0, n);
+                    if (buf == null) buf = new byte[0];
+                    pos = 0;
+                } else {
+                    buf = cipher.doFinal();   // throws on wrong passphrase / damage
+                    if (buf == null) buf = new byte[0];
+                    pos = 0;
+                    finalized = true;
+                }
+            }
+            return true;
+        }
+
+        void readFully(byte[] out, int off, int len) throws Exception {
+            int done = 0;
+            while (done < len) {
+                if (!fill()) throw new EOFException("backup ends early");
+                int take = Math.min(len - done, buf.length - pos);
+                System.arraycopy(buf, pos, out, off + done, take);
+                pos += take;
+                done += take;
+            }
+        }
+
+        int readInt() throws Exception {
+            byte[] b = new byte[4];
+            readFully(b, 0, 4);
+            return ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16)
+                    | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
+        }
+
+        long readLong() throws Exception {
+            byte[] b = new byte[8];
+            readFully(b, 0, 8);
+            long v = 0;
+            for (int i = 0; i < 8; i++) v = (v << 8) | (b[i] & 0xFF);
+            return v;
+        }
+
+        /** Streams exactly len plaintext bytes through the sealing cipher into out. */
+        void copyTo(OutputStream out, long len, Cipher seal) throws Exception {
+            byte[] tmp = new byte[65536];
+            long left = len;
+            while (left > 0) {
+                int want = (int) Math.min(tmp.length, left);
+                readFully(tmp, 0, want);
+                byte[] o = seal.update(tmp, 0, want);
+                if (o != null) out.write(o);
+                left -= want;
+            }
+        }
+
+        void finish() throws Exception {
+            while (true) {
+                if (pos < buf.length) throw new Exception("backup has trailing data");
+                if (finalized) {
+                    if (!rawDone) throw new Exception("backup has trailing data");
+                    return;
+                }
+                if (!fill()) throw new Exception("backup ends early");
+            }
+        }
+    }
+
+    // ---------- export ----------
+
+    private void askExportPassphrase() {
+        if (entries.isEmpty()) {
+            lockerStatus.setText("The locker is empty - nothing to back up yet.");
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText p1 = new EditText(this);
+        p1.setHint("Backup passphrase");
+        p1.setSingleLine(true);
+        p1.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText p2 = new EditText(this);
+        p2.setHint("Type it again");
+        p2.setSingleLine(true);
+        p2.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(p1);
+        box.addView(p2);
+        new AlertDialog.Builder(this)
+            .setTitle("Export backup")
+            .setMessage("The whole locker is sealed into one file under this passphrase. "
+                    + "There is no recovery if you forget it - the passphrase is the only "
+                    + "key the backup has.")
+            .setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Choose where to save", (d, w) -> {
+                String a = p1.getText().toString(), b = p2.getText().toString();
+                if (a.isEmpty()) {
+                    lockerStatus.setText("Export stopped - the passphrase was empty.");
+                    return;
+                }
+                if (!a.equals(b)) {
+                    lockerStatus.setText("Export stopped - the two passphrases did not match.");
+                    return;
+                }
+                backupPass = a.toCharArray();
+                internalNav = true;
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/octet-stream");
+                i.putExtra(Intent.EXTRA_TITLE, "filelocker-backup.flbak");
+                startActivityForResult(i, REQ_EXPORT);
+            })
+            .show();
+    }
+
+    private void exportBackup(Uri dest) {
+        backupDest = dest;
+        try {
+            backupTmp = new File(getCacheDir(), "backup-export.flbak");
+            if (backupTmp.exists()) backupTmp.delete();
+            byte[] salt = new byte[16];
+            new SecureRandom().nextBytes(salt);
+            SecretKey key = deriveBackupKey(backupPass, salt, BACKUP_ITERATIONS);
+            Cipher c = Cipher.getInstance(TRANSFORM);
+            c.init(Cipher.ENCRYPT_MODE, key);
+            FileOutputStream raw = new FileOutputStream(backupTmp);
+            raw.write(new byte[]{'F', 'L', 'B', 'K'});
+            raw.write(1);
+            raw.write(salt);
+            writeIntBE(raw, BACKUP_ITERATIONS);
+            raw.write(c.getIV());
+            backupOut = new DataOutputStream(new CipherOutputStream(raw, c));
+            backupOut.writeInt(entries.size());
+            exportStep(0);
+        } catch (Exception e) {
+            abortExport("Export failed: " + e.getClass().getSimpleName() + " - " + e.getMessage());
+        }
+    }
+
+    private void exportStep(int i) {
+        if (i >= entries.size()) { finishExport(); return; }
+        Entry e = entries.get(i);
+        File blob = blobFile(e.id);
+        try {
+            Cipher c = decryptCipher(readIv(blob));
+            withAuthedCipher(c, "Export backup",
+                    "Decrypting \u201C" + e.name + "\u201D (" + (i + 1) + " of " + entries.size() + ")",
+                    lockerStatus, authed -> {
+                        try {
+                            byte[] nb = e.name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            byte[] mb = (e.mime == null ? "" : e.mime)
+                                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            backupOut.writeInt(nb.length);
+                            backupOut.write(nb);
+                            backupOut.writeInt(mb.length);
+                            backupOut.write(mb);
+                            // GCM ciphertext is exactly the plaintext's length,
+                            // so the sealed size minus IV and tag is the true size -
+                            // right even for files whose size was never known.
+                            backupOut.writeLong(blob.length() - 28);
+                            FileInputStream in = new FileInputStream(blob);
+                            try {
+                                in.skip(12);
+                                streamThrough(authed, in, backupOut);
+                            } finally {
+                                in.close();
+                            }
+                            exportStep(i + 1);
+                        } catch (Exception ex) {
+                            abortExport("Export stopped at \u201C" + e.name + "\u201D: " + ex.getMessage());
+                        }
+                    });
+        } catch (Exception ex) {
+            abortExport("Export stopped at \u201C" + e.name + "\u201D: " + ex.getMessage());
+        }
+    }
+
+    private void finishExport() {
+        try {
+            backupOut.close();           // doFinal: the backup's seal lands
+            backupOut = null;
+            InputStream in = new FileInputStream(backupTmp);
+            OutputStream out = getContentResolver().openOutputStream(backupDest);
+            try {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            } finally {
+                in.close();
+                if (out != null) out.close();
+            }
+            long bytes = backupTmp.length();
+            int count = entries.size();
+            backupTmp.delete();
+            backupTmp = null;
+            backupDest = null;
+            wipeBackupPass();
+            lockerStatus.setText("Backup exported - " + count + " files, " + fmtSize(bytes)
+                    + ", sealed under your passphrase.\n"
+                    + "RESTORE BACKUP in any install of File Locker opens it "
+                    + "with the same passphrase.");
+        } catch (Exception e) {
+            abortExport("Export failed while saving: " + e.getMessage());
+        }
+    }
+
+    private void abortExport(String msg) {
+        try { if (backupOut != null) backupOut.close(); } catch (Exception ignored) {}
+        backupOut = null;
+        if (backupTmp != null) { backupTmp.delete(); backupTmp = null; }
+        backupDest = null;
+        wipeBackupPass();
+        lockerStatus.setText(msg);
+    }
+
+    // ---------- import ----------
+
+    private void pickBackup() {
+        internalNav = true;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, REQ_BACKUP_PICK);
+    }
+
+    private void askImportPassphrase(Uri uri) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText p = new EditText(this);
+        p.setHint("Backup passphrase");
+        p.setSingleLine(true);
+        p.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(p);
+        new AlertDialog.Builder(this)
+            .setTitle("Restore backup")
+            .setMessage("Every file in the backup is re-sealed under this phone's own key "
+                    + "and added to the locker. Nothing is restored until the backup's "
+                    + "seal verifies end to end.")
+            .setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Restore", (d, w) -> {
+                if (p.getText().toString().isEmpty()) {
+                    lockerStatus.setText("Restore stopped - the passphrase was empty.");
+                    return;
+                }
+                backupPass = p.getText().toString().toCharArray();
+                importBackup(uri);
+            })
+            .show();
+    }
+
+    private void importBackup(Uri uri) {
+        restored.clear();
+        try {
+            InputStream raw = getContentResolver().openInputStream(uri);
+            if (raw == null) throw new Exception("could not open the backup file");
+            byte[] magic = new byte[4];
+            readRawFully(raw, magic);
+            if (magic[0] != 'F' || magic[1] != 'L' || magic[2] != 'B' || magic[3] != 'K')
+                throw new Exception("that is not a File Locker backup");
+            int ver = raw.read();
+            if (ver != 1) throw new Exception("unknown backup version " + ver);
+            byte[] salt = new byte[16];
+            readRawFully(raw, salt);
+            int iter = readRawInt(raw);
+            byte[] iv = new byte[12];
+            readRawFully(raw, iv);
+            SecretKey key = deriveBackupKey(backupPass, salt, iter);
+            Cipher c = Cipher.getInstance(TRANSFORM);
+            c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+            bkReader = new BackupReader(raw, c);
+            bkTotal = bkReader.readInt();
+            if (bkTotal < 0 || bkTotal > 10000)
+                throw new Exception("the backup list is damaged - wrong passphrase?");
+            bkDone = 0;
+            importStep();
+        } catch (Exception e) {
+            abortImport("Restore failed: " + e.getClass().getSimpleName() + " - " + e.getMessage());
+        }
+    }
+
+    private void importStep() {
+        if (bkDone >= bkTotal) { finishImport(); return; }
+        try {
+            int nl = bkReader.readInt();
+            if (nl < 0 || nl > 1024) throw new Exception("the backup is damaged - wrong passphrase?");
+            byte[] nb = new byte[nl];
+            bkReader.readFully(nb, 0, nl);
+            int ml = bkReader.readInt();
+            if (ml < 0 || ml > 1024) throw new Exception("the backup is damaged - wrong passphrase?");
+            byte[] mb = new byte[ml];
+            bkReader.readFully(mb, 0, ml);
+            long size = bkReader.readLong();
+            if (size < 0 || size > 536870912L)
+                throw new Exception("the backup is damaged - wrong passphrase?");
+            String name = new String(nb, java.nio.charset.StandardCharsets.UTF_8);
+            String mime = new String(mb, java.nio.charset.StandardCharsets.UTF_8);
+            if (mime.isEmpty()) mime = "application/octet-stream";
+            long id = System.currentTimeMillis();
+            while (blobFile(id).exists()) id++;
+            final long fId = id;
+            final Entry e = new Entry(fId, name, mime, size, System.currentTimeMillis());
+            Cipher c = encryptCipher();
+            withAuthedCipher(c, "Restore backup",
+                    "Sealing \u201C" + name + "\u201D (" + (bkDone + 1) + " of " + bkTotal + ")",
+                    lockerStatus, authed -> {
+                        try {
+                            File blob = blobFile(fId);
+                            FileOutputStream out = new FileOutputStream(blob);
+                            try {
+                                out.write(authed.getIV());
+                                bkReader.copyTo(out, size, authed);
+                                byte[] fin = authed.doFinal();
+                                if (fin != null) out.write(fin);
+                            } finally {
+                                out.close();
+                            }
+                            restored.add(e);
+                            bkDone++;
+                            importStep();
+                        } catch (Exception ex) {
+                            abortImport("Restore stopped at \u201C" + name + "\u201D: " + ex.getMessage());
+                        }
+                    });
+        } catch (Exception e) {
+            abortImport("Restore failed: " + e.getClass().getSimpleName() + " - " + e.getMessage());
+        }
+    }
+
+    private void finishImport() {
+        try {
+            bkReader.finish();           // the seal's verdict: tag must verify
+            bkReader = null;
+            int n = restored.size();
+            entries.addAll(restored);
+            restored.clear();
+            wipeBackupPass();
+            if (n == 0) {
+                lockerStatus.setText("The backup held no files - nothing restored.");
+                return;
+            }
+            sealIndex("Saving the restored file list", lockerStatus, () -> {
+                refreshList();
+                lockerStatus.setText("Restored " + n + (n == 1 ? " file" : " files")
+                        + " from the backup - each re-sealed under this phone's key.");
+            });
+        } catch (Exception e) {
+            abortImport("Restore failed at the final check: " + e.getMessage()
+                    + " - nothing was restored.");
+        }
+    }
+
+    private void abortImport(String msg) {
+        for (Entry e : restored) blobFile(e.id).delete();
+        restored.clear();
+        bkReader = null;
+        wipeBackupPass();
+        lockerStatus.setText(msg);
     }
 
     // ================= flows: reset =================
