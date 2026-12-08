@@ -1,12 +1,24 @@
 # FileLocker
 A file lock system to keep you important  digital assets protected from loose. Using biometrics and file encrypted system anyone has no opportunity of sniping what your data look like.
 
+![A fresh locker, empty](docs/locker-empty.jpg)
+
+*A fresh locker — created empty, every door on the face: ADD FILE, LOCK, EXPORT BACKUP, RESTORE BACKUP.*
+
+![The locker unlocked, nine files sealed](docs/locker-files.jpg)
+
+*Unlocked — nine files sealed, each listed with its size and the date it was sealed.*
+
+![The Export backup dialog](docs/export-backup.jpg)
+
+*EXPORT BACKUP asks for a passphrase, typed twice. The passphrase is the backup's only key — there is no recovery.*
+
 ---
 
 A fingerprint-locked vault for critical files — contracts, birth certificates,
 ID cards, documents that must not travel in the open — written in **plain Java**,
-built **without Gradle**, and small on purpose (two Java files, ~850 lines),
-so you can read all of it and understand every statement.
+built **without Gradle**, and small enough to read all of it (two Java files;
+the main one runs about 1,240 lines), so you can understand every statement.
 
 ## What it does
 
@@ -18,12 +30,19 @@ so you can read all of it and understand every statement.
   authenticates, and it invalidates itself if a new fingerprint is enrolled.
 - **Files move only through the system picker** (Storage Access Framework).
   The app holds **no storage permission** and **no INTERNET permission**,
-  and backups are off (`allowBackup="false"`).
+  and backups by the system are off (`allowBackup="false"`).
 - **Open** decrypts to a temporary copy, shown through a small hand-rolled
   ContentProvider; the temp copy is wiped when you come back, when the
   locker locks, and on cold start.
 - **Restore** copies a file back out to a place you pick. The sealed copy
   stays in the locker.
+- **Backup & restore of the whole locker** (v1.2): EXPORT BACKUP seals every
+  file into one backup file under a key derived from a passphrase you set
+  (PBKDF2 → AES-256-GCM). RESTORE BACKUP opens that file in any install and
+  re-seals each file under that phone's own key — so the vault's contents
+  survive a lost or replaced phone. Both directions are all-or-nothing:
+  nothing is written or committed until the backup's seal verifies end to
+  end, so a wrong passphrase restores nothing.
 - **Delete** and **Reset Locker** both stand behind a confirm dialog *and*
   a fresh biometric prompt. The dialog only asks; the finger decides.
 - **Auto-lock** when you leave the app (paused while its own picker or a
@@ -35,13 +54,16 @@ so you can read all of it and understand every statement.
 ## The honest limits — read this before trusting it
 
 - The KeyStore key **cannot be exported**, by design. If the app is
-  uninstalled or its key is invalidated, **every sealed file becomes
-  unrecoverable** — that is the price of a key that cannot leak, and it is
-  also why an update must always be signed with the same key as the
-  install it replaces.
+  uninstalled or its key is invalidated, the sealed files *on that phone*
+  become unrecoverable — that is the price of a key that cannot leak, and
+  it is also why an update must always be signed with the same key as the
+  install it replaces. Since v1.2 the answer is the backup above: export
+  one while the locker is healthy, keep it somewhere safe, and the
+  *contents* are no longer hostage to one phone.
 - This protects files **at rest, on this phone**. It does not protect a
-  file while you are viewing it (a decrypted copy exists for the viewer),
-  and it is not a backup. Keep originals of anything you cannot lose.
+  file while you are viewing it (a decrypted copy exists for the viewer).
+  And a backup is only as strong as its passphrase — there is no recovery
+  if you forget it.
 
 ## How it works, block by block
 
@@ -57,8 +79,9 @@ sections are bannered in the source, in this order:
 | 5 | Unlock / lock | `MainActivity` | the two states of the locker and what each wipes |
 | 6 | Add flow | `pickFile` → `sealPickedFile` | picker in, sealed blob + sealed index out (two prompts: one for the file, one for the list) |
 | 7 | Entry actions | `openFile`, `restoreTo`, delete | view via temp copy, copy out, or destroy — each gated |
-| 8 | Reset | `MainActivity` | the gated wipe of blobs, index, and key |
-| 9 | Viewer bridge | `FileProvider.java` | a ContentProvider jailed to the temp-view folder by canonical path; serves one file to one viewer, grants nothing else |
+| 8 | Backup & restore | `MainActivity` ("flows: backup & restore") | the whole vault out under a passphrase, and back in under a new phone's key — all-or-nothing both ways |
+| 9 | Reset | `MainActivity` | the gated wipe of blobs, index, and key |
+| 10 | Viewer bridge | `FileProvider.java` | a ContentProvider jailed to the temp-view folder by canonical path; serves one file to one viewer, grants nothing else |
 
 ## Build it
 
@@ -87,8 +110,8 @@ code — or the update will not install over the old one.
 ### GitHub Actions (optional)
 
 - **Build APK** runs on every push and offers the APK as an artifact.
-- **Release APK** runs when you push a tag like `v1.1` and publishes a
-  release whose asset carries its tag: `FileLocker-v1.1.apk`.
+- **Release APK** runs when you push a tag like `v1.2` and publishes a
+  release whose asset carries its tag: `FileLocker-v1.2.apk`.
 - Add a `KEYSTORE_B64` secret (base64 of your keystore) plus `KEYSTORE_PASS`,
   `KEY_ALIAS`, `KEY_PASS` and releases sign with your key. Without them,
   a temporary debug key is used — fine for study, but it cannot update an
@@ -109,12 +132,15 @@ the add flow end to end. Then try, one at a time:
 4. Find the two prompts in the add flow and why the index needs its own.
 5. Break it on purpose: enroll a new fingerprint and watch what the key
    does — on a test install, with nothing sealed that you need.
+6. Trace the backup: one stream, one seal. Why does a wrong passphrase
+   restore *nothing* instead of restoring garbage? Find the exact line
+   where the verdict lands.
 
 Every statement must be understood. That is the exercise.
 
 ## License
 
-MIT — see `LICENSE`.
+GNU GPL v2 — see `LICENSE`.
 
 Developed by Bain Amigo. Built on a phone, with Termux and the Android
 SDK command-line tools — no desktop, no IDE.
