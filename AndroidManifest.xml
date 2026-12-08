@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- File Locker v1.0 — fingerprint-locked custody for critical files.
+     Every locked file is streamed AES-256-GCM ciphertext; the key
+     lives in the Android KeyStore and refuses every use until the
+     owner authenticates. Files move only through the system picker:
+     no storage permission, no INTERNET permission. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.bainamigo.filelocker"
+    android:versionCode="2"
+    android:versionName="1.1">
+
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+
+    <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
+    <uses-feature android:name="android.hardware.biometrics.face" android:required="false" />
+
+    <application
+        android:label="File Locker"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name=".FileProvider"
+            android:authorities="com.bainamigo.filelocker.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
