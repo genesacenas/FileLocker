@@ -285,9 +285,11 @@ public class MainActivity extends Activity {
                 .setSubtitle(subtitle);
         if (Build.VERSION.SDK_INT >= 30) {
             b.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG);
-        } else {
-            b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {});
         }
+        // Negative button always: Android 13 OEM builds reject the
+        // prompt without it ("Negative text must be set and
+        // non-empty", Philippines field test 2026-12-15).
+        b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {});
         BiometricPrompt prompt = b.build();
         Executor exec = getMainExecutor();
         prompt.authenticate(new BiometricPrompt.CryptoObject(cipher),
@@ -321,9 +323,11 @@ public class MainActivity extends Activity {
                 .setSubtitle(subtitle);
         if (Build.VERSION.SDK_INT >= 30) {
             b.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG);
-        } else {
-            b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {});
         }
+        // Negative button always: Android 13 OEM builds reject the
+        // prompt without it ("Negative text must be set and
+        // non-empty", Philippines field test 2026-12-15).
+        b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {});
         b.build().authenticate(new CancellationSignal(), getMainExecutor(),
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override public void onAuthenticationError(int code, CharSequence msg) {
